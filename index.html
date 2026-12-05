@@ -615,6 +615,327 @@
 
     buildSolvedCube();
     requestAnimationFrame(render);
+        // --- STEP 2: DIRECT FACE SWIPE + AUTO-SOLVER + CLICK SOUNDS ---
+    (function () {
+      // Add middle slice moves (M, E, S) so swiping center rows/columns works too
+      Object.assign(MOVE_MAP, {
+        "M":  { axis: "x", layer: 0, dir:  1 },
+        "M'": { axis: "x", layer: 0, dir: -1 },
+        "E":  { axis: "y", layer: 0, dir:  1 },
+        "E'": { axis: "y", layer: 0, dir: -1 },
+        "S":  { axis: "z", layer: 0, dir: -1 },
+        "S'": { axis: "z", layer: 0, dir:  1 }
+      });
+
+      const style = document.createElement("style");
+      style.textContent = `
+        .stats { gap: 6px !important; align-items: center; }
+        .pill { padding: 5px 9px !important; font-size: 11.5px !important; }
+        #soundBtn { cursor: pointer; }
+        .actions { grid-template-columns: 1.2fr 1fr 0.9fr 0.9fr !important; }
+        .act-btn.solve-btn {
+          background: rgba(168, 85, 247, 0.2);
+          border-color: rgba(168, 85, 247, 0.45);
+          color: #e9d5ff;
+        }
+      `;
+      document.head.appendChild(style);
+
+      // Update hint text & add Sound + Solve buttons
+      const hintEl = document.querySelector(".hint");
+      if (hintEl) hintEl.textContent = "Swipe cube face to turn • Drag outside to rotate";
+
+      const statsEl = document.querySelector(".stats");
+      const soundBtn = document.createElement("button");
+      soundBtn.className = "pill";
+      soundBtn.id = "soundBtn";
+      soundBtn.textContent = "🔊";
+      if (statsEl) statsEl.appendChild(soundBtn);
+
+      const scrambleBtn = document.getElementById("scrambleBtn");
+      const solveBtn = document.createElement("button");
+      solveBtn.className = "act-btn solve-btn";
+      solveBtn.id = "solveBtn";
+      solveBtn.textContent = "🤖 Solve";
+      if (scrambleBtn) scrambleBtn.insertAdjacentElement("afterend", solveBtn);
+
+      // --- 1. SPEEDCUBE MECHANICAL CLICK SOUND ---
+      let soundOn = localStorage.getItem("cubeProSound") !== "off";
+      let audioCtx = null;
+
+      function updateSoundUI() {
+        soundBtn.textContent = soundOn ? "🔊" : "🔇";
+        soundBtn.style.opacity = soundOn ? "1" : "0.55";
+      }
+      updateSoundUI();
+
+      soundBtn.addEventListener("click", () => {
+        soundOn = !soundOn;
+        localStorage.setItem("cubeProSound", soundOn ? "on" : "off");
+        updateSoundUI();
+        if (soundOn) playClick(1);
+      });
+
+      function playClick(vol = 1) {
+        if (!soundOn) return;
+        try {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return;
+          if (!audioCtx) audioCtx = new AC();
+          if (audioCtx.state === "suspended") audioCtx.resume();
+
+          const now = audioCtx.currentTime;
+          // Crisp low-mid snap
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = "triangle";
+          osc.frequency.setValueAtTime(280 + Math.random() * 50, now);
+          osc.frequency.exponentialRampToValueAtTime(85, now + 0.032);
+          gain.gain.setValueAtTime(0.18 * vol, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.036);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(now);
+          osc.stop(now + 0.04);
+
+          // Tiny plastic click noise burst
+          const bufLen = Math.floor(audioCtx.sampleRate * 0.018);
+          const buf = audioCtx.createBuffer(1, bufLen, audioCtx.sampleRate);
+          const data = buf.getChannelData(0);
+          for (let i = 0; i < bufLen; i++) {
+            data[i] = (Math.random() * 2 - 1) * (1 - i / bufLen);
+          }
+          const noise = audioCtx.createBufferSource();
+          noise.buffer = buf;
+          const filter = audioCtx.createBiquadFilter();
+          filter.type = "bandpass";
+          filter.frequency.value = 1800;
+          const nGain = audioCtx.createGain();
+          nGain.gain.setValueAtTime(0.16 * vol, now);
+          nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
+          noise.connect(filter);
+          filter.connect(nGain);
+          nGain.connect(audioCtx.destination);
+          noise.start(now);
+        } catch {}
+      }
+
+      // --- 2. MOVE HISTORY TRACKING & SMART AUTO-SOLVER ---
+      let fullHistory = [];
+      let solvingRemaining = 0;
+
+      const _origCommit = commitMove;
+      commitMove = function (anim) {
+        _origCommit(anim);
+        playClick(anim.isScramble ? 0.55 : 1);
+
+        if (solvingRemaining > 0) {
+          fullHistory.push(anim.code);
+          solvingRemaining--;
+          if (solvingRemaining === 0) {
+            fullHistory = [];
+            undoStack = [];
+            moveCount = 0;
+            isScrambled = false;
+            movesPill.textContent = "Moves: 0";
+            timerPill.textContent = "00:00.0";
+            timerPill.classList.add("solved");
+            winBanner.textContent = "🤖 Cube Solved!";
+            winBanner.classList.add("show");
+            if (navigator.vibrate) navigator.vibrate([40, 30, 60]);
+          }
+        } else {
+          if (anim.isUndo) {
+            fullHistory.pop();
+          } else {
+            fullHistory.push(anim.code);
+          }
+          if (isCubeSolved()) fullHistory = [];
+        }
+      };
+
+      function simplifyMoves(list) {
+        const seq = list.slice().reverse().map(invertMove);
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (let i = 0; i < seq.length; i++) {
+            if (i + 1 < seq.length && seq[i] === invertMove(seq[i + 1])) {
+              seq.splice(i, 2);
+              changed = true;
+              break;
+            }
+            if (i + 2 < seq.length && seq[i] === seq[i + 1] && seq[i] === seq[i + 2]) {
+              seq.splice(i, 3, invertMove(seq[i]));
+              changed = true;
+              break;
+            }
+          }
+        }
+        return seq;
+      }
+
+      solveBtn.addEventListener("click", () => {
+        if (solvingRemaining > 0 || isCubeSolved() || !fullHistory.length) return;
+        if (navigator.vibrate) navigator.vibrate(18);
+        const steps = simplifyMoves(fullHistory);
+        if (!steps.length) return;
+        moveQueue = [];
+        activeAnim = null;
+        stopTimer();
+        winBanner.classList.remove("show");
+        timerPill.classList.remove("solved");
+        solvingRemaining = steps.length;
+        steps.forEach((m) => queueMove(m, { duration: 95, isScramble: true }));
+      });
+
+      document.getElementById("resetBtn").addEventListener("click", () => {
+        solvingRemaining = 0;
+        fullHistory = [];
+      });
+      if (scrambleBtn) {
+        scrambleBtn.addEventListener("click", () => {
+          solvingRemaining = 0;
+        });
+      }
+
+      // --- 3. DIRECT FINGER SWIPE ON CUBE FACES ---
+      const stageEl = document.querySelector(".stage");
+
+      function projectPoint(p) {
+        const camDist = 9.2;
+        const fov = Math.min(cw, ch) * 1.48;
+        const vp = matVec(viewMat, p);
+        const s = fov / (camDist - vp[2]);
+        return [cw / 2 + vp[0] * s, ch / 2 - vp[1] * s];
+      }
+
+      function pointInQuad(px, py, pts) {
+        let pos = 0, neg = 0;
+        for (let i = 0; i < 4; i++) {
+          const [x1, y1] = pts[i];
+          const [x2, y2] = pts[(i + 1) % 4];
+          const cross = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+          if (cross >= 0) pos++;
+          if (cross <= 0) neg++;
+        }
+        return pos === 4 || neg === 4;
+      }
+
+      function hitTestSticker(mx, my) {
+        const camDist = 9.2;
+        const half = 0.475;
+        let best = null;
+
+        for (const cubie of cubies) {
+          for (const f of cubie.faces) {
+            if (!f.color) continue;
+            const fc = [
+              cubie.pos[0] + f.n[0] * half,
+              cubie.pos[1] + f.n[1] * half,
+              cubie.pos[2] + f.n[2] * half
+            ];
+            const vfc = matVec(viewMat, fc);
+            const vfn = matVec(viewMat, f.n);
+            const toCamX = -vfc[0], toCamY = -vfc[1], toCamZ = camDist - vfc[2];
+            if (toCamX * vfn[0] + toCamY * vfn[1] + toCamZ * vfn[2] <= 0) continue;
+
+            const [u, v] = faceTangents(f.n);
+            const offsets = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+            const pts = offsets.map(([su, sv]) => projectPoint([
+              cubie.pos[0] + f.n[0] * half + (u[0] * su + v[0] * sv) * half,
+              cubie.pos[1] + f.n[1] * half + (u[1] * su + v[1] * sv) * half,
+              cubie.pos[2] + f.n[2] * half + (u[2] * su + v[2] * sv) * half
+            ]));
+
+            if (pointInQuad(mx, my, pts)) {
+              const distSq = toCamX * toCamX + toCamY * toCamY + toCamZ * toCamZ;
+              if (!best || distSq < best.distSq) {
+                best = { cubie, face: f, fc, u, v, distSq };
+              }
+            }
+          }
+        }
+        return best;
+      }
+
+      let swipeInfo = null;
+
+      stageEl.addEventListener("pointerdown", (e) => {
+        if (e.target !== canvas) return;
+        if (activeAnim || moveQueue.length || solvingRemaining > 0) return;
+
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const hit = hitTestSticker(mx, my);
+
+        if (hit) {
+          // Intercept touch on cube sticker so it turns a slice instead of rotating camera
+          e.stopPropagation();
+          swipeInfo = { hit, startX: mx, startY: my, pointerId: e.pointerId };
+        }
+      }, true);
+
+      window.addEventListener("pointermove", (e) => {
+        if (!swipeInfo || e.pointerId !== swipeInfo.pointerId) return;
+        const rect = canvas.getBoundingClientRect();
+        const dx = (e.clientX - rect.left) - swipeInfo.startX;
+        const dy = (e.clientY - rect.top) - swipeInfo.startY;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 22) return;
+
+        const { cubie, face, fc, u, v } = swipeInfo.hit;
+        swipeInfo = null;
+
+        const p0 = projectPoint(fc);
+        const pu = projectPoint([fc[0] + u[0] * 0.5, fc[1] + u[1] * 0.5, fc[2] + u[2] * 0.5]);
+        const pv = projectPoint([fc[0] + v[0] * 0.5, fc[1] + v[1] * 0.5, fc[2] + v[2] * 0.5]);
+
+        const su = [pu[0] - p0[0], pu[1] - p0[1]];
+        const sv = [pv[0] - p0[0], pv[1] - p0[1]];
+        const lu = Math.hypot(su[0], su[1]) || 1;
+        const lv = Math.hypot(sv[0], sv[1]) || 1;
+        su[0] /= lu; su[1] /= lu;
+        sv[0] /= lv; sv[1] /= lv;
+
+        const sw = [dx / dist, dy / dist];
+        const dotU = sw[0] * su[0] + sw[1] * su[1];
+        const dotV = sw[0] * sv[0] + sw[1] * sv[1];
+
+        const moveVec = Math.abs(dotU) >= Math.abs(dotV)
+          ? (dotU > 0 ? u : [-u[0], -u[1], -u[2]])
+          : (dotV > 0 ? v : [-v[0], -v[1], -v[2]]);
+
+        // Rotation axis = face normal x swipe direction
+        const n = face.n;
+        const wx = n[1] * moveVec[2] - n[2] * moveVec[1];
+        const wy = n[2] * moveVec[0] - n[0] * moveVec[2];
+        const wz = n[0] * moveVec[1] - n[1] * moveVec[0];
+
+        let axis, dir;
+        if (wx !== 0) { axis = "x"; dir = wx > 0 ? 1 : -1; }
+        else if (wy !== 0) { axis = "y"; dir = wy > 0 ? 1 : -1; }
+        else { axis = "z"; dir = wz > 0 ? 1 : -1; }
+
+        const layer = cubie.pos[AXIS_IDX[axis]];
+        const match = Object.entries(MOVE_MAP).find(
+          ([, spec]) => spec.axis === axis && spec.layer === layer && spec.dir === dir
+        );
+        if (match) {
+          if (navigator.vibrate) navigator.vibrate(10);
+          winBanner.classList.remove("show");
+          timerPill.classList.remove("solved");
+          queueMove(match[0]);
+        }
+      });
+
+      const clearSwipe = (e) => {
+        if (swipeInfo && e.pointerId === swipeInfo.pointerId) swipeInfo = null;
+      };
+      window.addEventListener("pointerup", clearSwipe);
+      window.addEventListener("pointercancel", clearSwipe);
+    })();
   </script>
 </body>
 </html>
